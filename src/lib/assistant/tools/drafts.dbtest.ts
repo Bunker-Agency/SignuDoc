@@ -394,3 +394,83 @@ test("delete_draft refuses another user's draft", async () => {
 
   assert.equal(still.rowCount, 1);
 });
+
+test("set_signers keeps an approver an approver when role is left out", async () => {
+  const ada = await createUser("Ada");
+  const envelopeId = await createDraft(ada.userId);
+  const first = await callTool(ada, "set_signers", {
+    envelopeId,
+    signers: [
+      { email: "dana@example.com", name: "Dana" },
+      { email: "pat@example.com", name: "Pat", role: "approver" },
+    ],
+  });
+
+  assert.equal(first.isError, false, first.text);
+
+  // A later call that only fixes a name says nothing about roles.
+  const second = await callTool(ada, "set_signers", {
+    envelopeId,
+    signers: [
+      { email: "dana@example.com", name: "Dana Reyes" },
+      { email: "PAT@example.com", name: "Pat" },
+    ],
+  });
+
+  assert.equal(second.isError, false, second.text);
+
+  const { rows } = await database.query<{ email: string; role: string }>(
+    "select email, role from signers where envelope_id = $1 order by sign_order",
+    [envelopeId],
+  );
+
+  assert.deepEqual(
+    rows.map(({ role }) => role),
+    ["signer", "approver"],
+  );
+});
+
+test("set_signers will not flatten signers who sign at the same time", async () => {
+  const ada = await createUser("Ada");
+  const envelopeId = await createDraft(ada.userId);
+  const first = await callTool(ada, "set_signers", {
+    envelopeId,
+    signers: [
+      { email: "dana@example.com", name: "Dana", signingStep: 1 },
+      { email: "eli@example.com", name: "Eli", signingStep: 1 },
+    ],
+  });
+
+  assert.equal(first.isError, false, first.text);
+
+  const withoutSteps = await callTool(ada, "set_signers", {
+    envelopeId,
+    signers: [
+      { email: "dana@example.com", name: "Dana" },
+      { email: "eli@example.com", name: "Eli Park" },
+    ],
+  });
+
+  assert.equal(withoutSteps.isError, true);
+  assert.match(withoutSteps.text, /sign at the same time/);
+
+  const withSteps = await callTool(ada, "set_signers", {
+    envelopeId,
+    signers: [
+      { email: "dana@example.com", name: "Dana", signingStep: 1 },
+      { email: "eli@example.com", name: "Eli Park", signingStep: 1 },
+    ],
+  });
+
+  assert.equal(withSteps.isError, false, withSteps.text);
+
+  const { rows } = await database.query<{ name: string; step: number }>(
+    "select name, signing_step as step from signers where envelope_id = $1 order by sign_order",
+    [envelopeId],
+  );
+
+  assert.deepEqual(rows, [
+    { name: "Dana", step: 1 },
+    { name: "Eli Park", step: 1 },
+  ]);
+});
