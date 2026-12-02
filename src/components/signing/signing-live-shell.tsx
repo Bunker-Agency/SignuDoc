@@ -40,14 +40,20 @@ import {
 } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  SignatureModeTabs,
+  type SignatureModeTabsPrimitives,
+} from "@/components/signing/signature-mode-tabs";
+import { SigningStateScreen } from "@/components/signing/signing-state-screen";
 import {
   type SigningCurrentField,
   type SigningPayload,
   type SigningVisibleField,
 } from "@/lib/schemas/signing";
 import { type SigningSubmission } from "@/lib/schemas/field";
+import { MAX_DECLINE_REASON_LENGTH } from "@/lib/schemas/signer";
 import {
   countAnswerableFields,
   isNumberEntry,
@@ -59,6 +65,9 @@ import {
   signerDetailsAsked,
   signerDetailValueForField,
 } from "@/lib/signer-details";
+import { getInitials } from "@/lib/initials";
+import { truncateToWholeCharacters } from "@/lib/text-truncate";
+import { postToEmbedParent } from "./embed-parent-message";
 
 const typedSignatureFont =
   '"Snell Roundhand", "Brush Script MT", "Segoe Script", cursive';
@@ -91,17 +100,23 @@ const defaultSubmitErrorMessage =
   "We couldn't finish signing right now. Reload the page or request a fresh signing link from the sender.";
 const defaultDeclineErrorMessage =
   "We couldn't record your decline right now. Reload the page or request a fresh signing link from the sender.";
+/** What a signer sees once their decline is recorded. */
+export const declinedConfirmation = {
+  description:
+    "Your decline has been recorded. No further action is needed, and this link no longer opens the document.",
+  title: "You declined to sign",
+};
+/** What an approver sees once their rejection is recorded. */
+export const rejectedConfirmation = {
+  description:
+    "Your rejection has been recorded and the sender has been told. No further action is needed, and this link no longer opens the document.",
+  title: "You rejected this document",
+};
 const compactFieldHeightThreshold = 0.045;
 const compactFieldWidthThreshold = 0.12;
 
-function getInitials(name: string): string {
-  return name
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part[0])
-    .join("")
-    .slice(0, 4)
-    .toUpperCase();
+function getSignerInitials(name: string): string {
+  return getInitials(name, { max: 4 });
 }
 
 function getFieldFrame(field: SigningCurrentField | SigningVisibleField) {
@@ -142,6 +157,8 @@ function getCanvasFieldLabel(
       return "Initial";
     case "date":
       return "Date";
+    case "name":
+      return "Name";
     case "text":
       return "Text";
     case "checkbox":
@@ -187,6 +204,8 @@ function getFieldLabel(
       return "Initial here";
     case "date":
       return "Date";
+    case "name":
+      return "Name";
     case "text":
       return "Enter text";
     case "checkbox":
@@ -253,6 +272,22 @@ function getRadioGroup(
   );
 }
 
+function withoutKey(record: Record<string, number>, key: string) {
+  if (!(key in record)) {
+    return record;
+  }
+
+  const next = { ...record };
+
+  delete next[key];
+
+  return next;
+}
+
+function describeTooLongAnswer(maxCharacters: number) {
+  return `This answer is too long to fit in its box on the document. Shorten it to ${maxCharacters} characters or fewer.`;
+}
+
 /** A number field holding something that is not a number. */
 function hasInvalidNumber(
   field: SigningCurrentField,
@@ -263,6 +298,12 @@ function hasInvalidNumber(
   return field.type === "number" && value.length > 0 && !isNumberEntry(value);
 }
 
+// Typed answers are checked against their box on the document while the
+// signer types, the same way signing checks them when they finish.
+function isTypedAnswerField(field: SigningCurrentField): boolean {
+  return field.type === "text" || field.type === "number";
+}
+
 function getSummaryLabel(field: SigningCurrentField) {
   switch (field.type) {
     case "signature":
@@ -271,6 +312,8 @@ function getSummaryLabel(field: SigningCurrentField) {
       return "Initials";
     case "date":
       return "Date";
+    case "name":
+      return "Name";
     case "text":
       return "Text input";
     case "checkbox":
@@ -320,11 +363,16 @@ function getCompletionValue(
     localDateLabel,
     signatureValues,
     signerDetails,
+    signerName,
     textValues,
-  }: EnteredValues & { localDateLabel: string },
+  }: EnteredValues & { localDateLabel: string; signerName: string },
 ) {
   if (field.type === "signature" || field.type === "initials") {
     return signatureValues[field.id]?.value ?? "Tap to sign";
+  }
+
+  if (field.type === "name") {
+    return signerName;
   }
 
   if (field.type === "text") {
@@ -349,7 +397,13 @@ function getCompletionValue(
   }
 
   if (field.type === "checkbox") {
-    return checkboxValues[field.id] ? "Checked" : "Optional";
+    // Only required checkboxes are listed, so an unticked one is still to
+    // do (issue #214).
+    return checkboxValues[field.id]
+      ? "Checked"
+      : field.required
+        ? "Tick the box"
+        : "Optional";
   }
 
   if (field.type === "radio") {
@@ -518,19 +572,23 @@ function describeProviderProblem(
     case "expired":
       return "Your earlier signing session ended before it finished. Nothing was signed, so you can try again.";
     case "name":
-      return `The certificate you signed with at ${providerName} is not in the name this document was sent to. Nothing was signed. If the name is wrong, ask the sender to send the document again under the name on your certificate.`;
+      return `The certificate you signed with at ${providerName} is not in the name this document was sent to. Nothing was signed. If your name was entered wrong, ask the sender to correct it to the name on your certificate. They can change it on this document, and you will get a new signing link.`;
     default:
       return `${providerName} could not complete your signature. Nothing was signed. Try again, or ask the sender for help.`;
   }
 }
 
 export function SigningLiveShell({
+  embedOrigin = null,
   record,
   signatureProblem = null,
 }: {
+  /** The site framing an embedded signing page, told when it is done. */
+  embedOrigin?: string | null;
   record: SigningPayload;
   signatureProblem?: ProviderSignatureProblem | null;
 }) {
+  const [hasDeclined, setHasDeclined] = useState(false);
   const [activePage, setActivePage] = useState(
     record.currentSignerFields[0]?.page ??
       record.visibleFields[0]?.page ??
@@ -560,6 +618,9 @@ export function SigningLiveShell({
   // Signed with a certificate in the signer's own name: Finish goes to the
   // signing provider, which signs, then sends the signer back.
   const providerSignature = record.providerSignature ?? null;
+  // An approver reviews the document and approves or rejects it. They have
+  // no fields, and Finish and Decline become Approve and Reject.
+  const isApprover = record.signer.role === "approver";
   const isReauthReady =
     part11 === null ||
     (isMeaningConfirmed &&
@@ -591,6 +652,14 @@ export function SigningLiveShell({
     signerDetailsNeeded.company !== null ||
       signerDetailsNeeded.jobTitle !== null,
   );
+  // Text answers too long for their box on the finished document, with how
+  // many characters would fit. Checked on the server as the signer types,
+  // with the fonts the document is drawn with.
+  const [tooLongAnswers, setTooLongAnswers] = useState<Record<string, number>>(
+    {},
+  );
+  const checkedAnswersRef = useRef<Record<string, string>>({});
+  const latestTextValuesRef = useRef(textValues);
   const [drawnSignatureVersion, setDrawnSignatureVersion] = useState(0);
   const [zoomLevel, setZoomLevel] = useState(DEFAULT_DOCUMENT_ZOOM_LEVEL);
   const [localDateLabel] = useState(() =>
@@ -618,6 +687,48 @@ export function SigningLiveShell({
     signerDetails,
     textValues,
   };
+  // Nothing the signer enters is saved until Finish, so leaving or
+  // reloading the page first would lose it. The browser asks before that
+  // happens (issue #99). Finishing or declining leaves on purpose.
+  const hasUnsubmittedEntries =
+    !hasDeclined &&
+    (Object.keys(signatureValues).length > 0 ||
+      Object.values(textValues).some((value) => value.trim().length > 0) ||
+      Object.values(checkboxValues).some(Boolean));
+  const leavingOnPurposeRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasUnsubmittedEntries) {
+      return;
+    }
+
+    function warnBeforeLeaving(event: BeforeUnloadEvent) {
+      if (leavingOnPurposeRef.current) {
+        return;
+      }
+
+      event.preventDefault();
+      // Older browsers ask only when this is set.
+      event.returnValue = " ";
+    }
+
+    // Coming back to this page with the browser's Back button (after a
+    // signing provider's redirect, say) restores it as it was left, so the
+    // signer is asked again before a later reload.
+    function askAgainOnReturn(event: PageTransitionEvent) {
+      if (event.persisted) {
+        leavingOnPurposeRef.current = false;
+      }
+    }
+
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    window.addEventListener("pageshow", askAgainOnReturn);
+
+    return () => {
+      window.removeEventListener("beforeunload", warnBeforeLeaving);
+      window.removeEventListener("pageshow", askAgainOnReturn);
+    };
+  }, [hasUnsubmittedEntries]);
   // A group of radio buttons is one question: it is listed and counted once.
   const seenRadioGroups = new Set<string>();
   const actionSummaryFields = record.currentSignerFields.filter((field) => {
@@ -648,7 +759,17 @@ export function SigningLiveShell({
   const invalidNumberCount = record.currentSignerFields.filter((field) =>
     hasInvalidNumber(field, textValues),
   ).length;
-  const canFinish = remainingFields === 0 && invalidNumberCount === 0;
+  const tooLongFields = record.currentSignerFields.filter(
+    (field) =>
+      isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined,
+  );
+  const canFinish =
+    remainingFields === 0 &&
+    invalidNumberCount === 0 &&
+    tooLongFields.length === 0;
+  const isInvalidEntry = (field: SigningCurrentField) =>
+    hasInvalidNumber(field, textValues) ||
+    (isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined);
   const requiredFieldCount = countAnswerableFields(
     record.currentSignerFields,
     (field) => field.required,
@@ -660,6 +781,93 @@ export function SigningLiveShell({
           ((requiredFieldCount - remainingFields) / requiredFieldCount) * 100,
         );
   const isDocumentReady = pdfRenderState === "ready";
+
+  useEffect(() => {
+    latestTextValuesRef.current = textValues;
+
+    const changed = record.currentSignerFields.filter(
+      (field) =>
+        isTypedAnswerField(field) &&
+        (textValues[field.id] ?? "").trim() !==
+          (checkedAnswersRef.current[field.id] ?? ""),
+    );
+
+    if (changed.length === 0) {
+      return;
+    }
+
+    // After a pause in typing, not on every key.
+    const timer = window.setTimeout(() => {
+      for (const field of changed) {
+        const value = (textValues[field.id] ?? "").trim();
+
+        checkedAnswersRef.current[field.id] = value;
+
+        if (!value) {
+          setTooLongAnswers((current) => withoutKey(current, field.id));
+          continue;
+        }
+
+        const isStillCurrent = () =>
+          (latestTextValuesRef.current[field.id] ?? "").trim() === value;
+        // A check that could not be made leaves no warning, so it never
+        // keeps Finish off: signing makes the same check when they finish.
+        // The answer is checked again the next time it changes.
+        const giveUp = () => {
+          if (checkedAnswersRef.current[field.id] === value) {
+            delete checkedAnswersRef.current[field.id];
+          }
+
+          if (isStillCurrent()) {
+            setTooLongAnswers((current) => withoutKey(current, field.id));
+          }
+        };
+
+        void fetch(record.fieldFitUrl, {
+          body: JSON.stringify({ fieldId: field.id, value }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        })
+          .then(async (response) => {
+            const payload = (await response.json().catch(() => null)) as {
+              fits?: boolean;
+              maxCharacters?: number;
+            } | null;
+
+            if (!response.ok || !payload) {
+              giveUp();
+              return;
+            }
+
+            // An answer changed since is checked again on its own.
+            if (!isStillCurrent()) {
+              return;
+            }
+
+            const maxCharacters =
+              payload.fits === false &&
+              typeof payload.maxCharacters === "number"
+                ? payload.maxCharacters
+                : null;
+
+            setTooLongAnswers((current) =>
+              maxCharacters === null
+                ? withoutKey(current, field.id)
+                : { ...current, [field.id]: maxCharacters },
+            );
+
+            // Opened before the answer was found too long: back to the
+            // page, where the box and the panel say what to shorten.
+            if (maxCharacters !== null) {
+              setIsFinishDialogOpen(false);
+            }
+          })
+          .catch(giveUp);
+      }
+    }, 400);
+
+    return () => window.clearTimeout(timer);
+  }, [record.currentSignerFields, record.fieldFitUrl, textValues]);
 
   function applyZoomLevel(nextZoomLevel: number) {
     if (nextZoomLevel <= DEFAULT_DOCUMENT_ZOOM_LEVEL) {
@@ -711,20 +919,28 @@ export function SigningLiveShell({
 
     try {
       const response = await fetch(
-        providerSignature?.startUrl ?? record.submitUrl,
+        isApprover && record.approveUrl
+          ? record.approveUrl
+          : (providerSignature?.startUrl ?? record.submitUrl),
         {
-          body: JSON.stringify({
-            ...buildSigningSubmissionPayload(record, enteredValues),
-            ...(part11
+          body: JSON.stringify(
+            isApprover
               ? {
-                  reauthentication: {
-                    email: reauthEmail,
-                    meaningConfirmed: true,
-                    password: reauthPassword,
-                  },
+                  clientTimezoneOffsetMinutes: new Date().getTimezoneOffset(),
                 }
-              : {}),
-          }),
+              : {
+                  ...buildSigningSubmissionPayload(record, enteredValues),
+                  ...(part11
+                    ? {
+                        reauthentication: {
+                          email: reauthEmail,
+                          meaningConfirmed: true,
+                          password: reauthPassword,
+                        },
+                      }
+                    : {}),
+                },
+          ),
           headers: {
             "content-type": "application/json",
           },
@@ -740,6 +956,7 @@ export function SigningLiveShell({
 
       if (!response.ok) {
         if (payload?.state) {
+          leavingOnPurposeRef.current = true;
           window.location.reload();
           return;
         }
@@ -750,19 +967,29 @@ export function SigningLiveShell({
         return;
       }
 
-      if (providerSignature) {
+      if (providerSignature && !isApprover) {
         if (!payload?.redirectUrl) {
           setSubmitError(defaultSubmitErrorMessage);
           setIsSubmitting(false);
           return;
         }
 
+        leavingOnPurposeRef.current = true;
         window.location.assign(payload.redirectUrl);
         return;
       }
 
       const fallbackRedirectPath = `${window.location.pathname.replace(/\/$/, "")}/done?title=${encodeURIComponent(record.envelopeTitle)}`;
 
+      if (embedOrigin) {
+        postToEmbedParent(embedOrigin, {
+          envelopeId: record.envelopeId,
+          signerId: record.signer.id,
+          type: "signudoc:signed",
+        });
+      }
+
+      leavingOnPurposeRef.current = true;
       window.location.assign(payload?.redirectPath ?? fallbackRedirectPath);
     } catch {
       setSubmitError(defaultSubmitErrorMessage);
@@ -825,6 +1052,7 @@ export function SigningLiveShell({
 
       if (!response.ok) {
         if (payload?.state) {
+          leavingOnPurposeRef.current = true;
           window.location.reload();
           return;
         }
@@ -834,7 +1062,18 @@ export function SigningLiveShell({
         return;
       }
 
-      window.location.reload();
+      if (embedOrigin) {
+        postToEmbedParent(embedOrigin, {
+          envelopeId: record.envelopeId,
+          signerId: record.signer.id,
+          type: "signudoc:declined",
+        });
+      }
+
+      // Not a reload: a decline retires this link, so reloading would land
+      // on "This link has expired" instead of saying the decline was
+      // recorded (issue #55).
+      setHasDeclined(true);
     } catch {
       setDeclineError(defaultDeclineErrorMessage);
       setIsDeclining(false);
@@ -873,6 +1112,20 @@ export function SigningLiveShell({
     }
   }
 
+  if (hasDeclined) {
+    const confirmation = isApprover
+      ? rejectedConfirmation
+      : declinedConfirmation;
+
+    return (
+      <SigningStateScreen
+        description={confirmation.description}
+        focusHeading
+        title={confirmation.title}
+      />
+    );
+  }
+
   return (
     <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-20 bg-[rgba(243,244,248,0.88)] backdrop-blur-md">
@@ -906,13 +1159,20 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              Decline
+              {isApprover ? "Reject" : "Decline"}
             </ShellButton>
           </div>
         </div>
       </header>
 
       <main className="mx-auto flex w-full max-w-[1320px] flex-1 flex-col gap-5 px-4 pb-8 pt-1 sm:px-6">
+        {isApprover ? (
+          <div className="notice notice-accent" role="status">
+            {record.senderName} asks you to review &ldquo;{record.envelopeTitle}
+            &rdquo; and approve or reject it. You have nothing to fill in, and
+            nothing of yours is added to the document.
+          </div>
+        ) : null}
         {signatureProblem && providerSignature ? (
           <div className="notice notice-danger" role="alert">
             {describeProviderProblem(
@@ -921,7 +1181,7 @@ export function SigningLiveShell({
             )}
           </div>
         ) : null}
-        <section className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <section className="grid grid-cols-[minmax(0,1fr)] gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
           <div className="flex min-w-0 flex-col gap-4">
             <div className="panel rounded-[1.25rem] px-4 py-3">
               <div className="flex flex-col gap-3 xl:grid xl:grid-cols-[1fr_auto_1fr] xl:items-center">
@@ -978,6 +1238,11 @@ export function SigningLiveShell({
                 <div className="flex justify-center xl:justify-end">
                   <SigningToolbarStatus
                     hasLockedFields={pageVisibleFields.length > 0}
+                    pageHasNoFields={
+                      isDocumentReady &&
+                      pageCurrentFields.length === 0 &&
+                      pageVisibleFields.length === 0
+                    }
                     remainingFields={remainingFields}
                   />
                 </div>
@@ -1039,7 +1304,15 @@ export function SigningLiveShell({
                               field={field}
                               key={field.id}
                               localDateLabel={localDateLabel}
-                              isInvalid={hasInvalidNumber(field, textValues)}
+                              isInvalid={isInvalidEntry(field)}
+                              tooLongMessage={
+                                tooLongAnswers[field.id] !== undefined
+                                  ? describeTooLongAnswer(
+                                      tooLongAnswers[field.id]!,
+                                    )
+                                  : null
+                              }
+                              signerName={record.signer.name}
                               onCheckboxChange={(checked) => {
                                 setSubmitError(null);
                                 setCheckboxValues((current) => {
@@ -1089,22 +1362,6 @@ export function SigningLiveShell({
                             />
                           ))
                         : null}
-
-                      {isDocumentReady &&
-                      pageCurrentFields.length === 0 &&
-                      pageVisibleFields.length === 0 ? (
-                        <div className="absolute inset-0 z-1 flex items-center justify-center px-6">
-                          <div className="max-w-[320px] rounded-[1.25rem] border-2 border-dashed border-(--border-strong) bg-white/92 px-6 py-7 text-center">
-                            <p className="text-lg font-extrabold tracking-[-0.02em] text-(--fg)">
-                              No signer fields on this page
-                            </p>
-                            <p className="mt-2 text-sm leading-6 text-(--secondary)">
-                              Move between pages to review your assigned fields
-                              and any completed values from earlier signers.
-                            </p>
-                          </div>
-                        </div>
-                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -1112,12 +1369,14 @@ export function SigningLiveShell({
             </div>
           </div>
 
-          <aside className="space-y-4 xl:sticky xl:top-[5.25rem] xl:self-start">
+          <aside className="min-w-0 space-y-4 xl:sticky xl:top-[5.25rem] xl:self-start">
             <section className="panel rounded-[1.25rem] p-5">
-              <p className="section-eyebrow">Current signer</p>
+              <p className="section-eyebrow">
+                {isApprover ? "Approver" : "Current signer"}
+              </p>
               <div className="mt-3 flex items-center gap-3">
                 <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-(--accent-soft) text-[0.9375rem] font-bold text-(--accent-ink)">
-                  {getInitials(record.signer.name)}
+                  {getSignerInitials(record.signer.name)}
                 </span>
                 <div className="min-w-0">
                   <p className="truncate text-[0.9375rem] font-bold text-(--fg)">
@@ -1129,7 +1388,7 @@ export function SigningLiveShell({
                 </div>
               </div>
 
-              <div className="well mt-5 p-4">
+              <div className="well mt-5 p-4" hidden={isApprover}>
                 <p className="section-eyebrow">Ready to finish</p>
                 <p className="mt-1.5 text-[0.9375rem] font-bold text-(--fg)">
                   {remainingFields === 0
@@ -1145,6 +1404,18 @@ export function SigningLiveShell({
                     {NUMBER_ENTRY_MESSAGE}
                   </p>
                 ) : null}
+                {tooLongFields.map((field) => (
+                  <p
+                    className="mt-1.5 text-[0.8125rem] font-semibold leading-5 text-(--danger)"
+                    key={field.id}
+                    role="alert"
+                  >
+                    A {field.type === "number" ? "number" : "text"} box on page{" "}
+                    {field.page} is full: shorten your answer to{" "}
+                    {tooLongAnswers[field.id]} characters or fewer so all of it
+                    fits on the document.
+                  </p>
+                ))}
                 <div
                   aria-hidden="true"
                   className="mt-3 h-2 overflow-hidden rounded-full bg-(--surface-strong)"
@@ -1171,12 +1442,15 @@ export function SigningLiveShell({
                     setIsFinishDialogOpen(true);
                   }}
                 >
-                  Finish
+                  {isApprover ? "Approve" : "Finish"}
                 </ShellButton>
               </div>
             </section>
 
-            <section className="panel rounded-[1.25rem] p-5">
+            <section
+              className="panel rounded-[1.25rem] p-5"
+              hidden={isApprover}
+            >
               <div className="flex items-center justify-between gap-3">
                 <p className="section-eyebrow">Assigned fields</p>
                 <span className="pill pill-neutral">
@@ -1191,13 +1465,17 @@ export function SigningLiveShell({
                       record.currentSignerFields,
                       enteredValues,
                     )}
-                    isInvalid={hasInvalidNumber(field, textValues)}
+                    isInvalid={isInvalidEntry(field)}
                     key={field.id}
                     label={`${getSummaryLabel(field)} · Page ${field.page}`}
                     value={getCompletionValue(
                       field,
                       record.currentSignerFields,
-                      { ...enteredValues, localDateLabel },
+                      {
+                        ...enteredValues,
+                        localDateLabel,
+                        signerName: record.signer.name,
+                      },
                     )}
                   />
                 ))}
@@ -1251,8 +1529,12 @@ export function SigningLiveShell({
 
       {isFinishDialogOpen ? (
         <DialogFrame
-          description={`You are signing "${record.envelopeTitle}" from ${record.senderName}.`}
-          title="Finish signing?"
+          description={
+            isApprover
+              ? `You are approving "${record.envelopeTitle}" from ${record.senderName}.`
+              : `You are signing "${record.envelopeTitle}" from ${record.senderName}.`
+          }
+          title={isApprover ? "Approve this document?" : "Finish signing?"}
           onClose={() => {
             if (isSubmitting) {
               return;
@@ -1262,7 +1544,13 @@ export function SigningLiveShell({
             setSubmitError(null);
           }}
         >
-          {providerSignature ? (
+          {isApprover ? (
+            <p className="text-sm leading-6 text-(--secondary)">
+              By clicking Approve, you confirm that you reviewed this document
+              and approve it. Your approval is recorded in its audit trail and
+              certificate. You place no signature on the document.
+            </p>
+          ) : providerSignature ? (
             <div className="grid gap-3 text-sm leading-6 text-(--secondary)">
               <p>
                 This document asks for{" "}
@@ -1355,13 +1643,17 @@ export function SigningLiveShell({
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >
-              {providerSignature
+              {isApprover
                 ? isSubmitting
-                  ? "Preparing..."
-                  : `Continue to ${providerSignature.providerName}`
-                : isSubmitting
-                  ? "Finishing..."
-                  : "Finish signing"}
+                  ? "Approving..."
+                  : "Approve"
+                : providerSignature
+                  ? isSubmitting
+                    ? "Preparing..."
+                    : `Continue to ${providerSignature.providerName}`
+                  : isSubmitting
+                    ? "Finishing..."
+                    : "Finish signing"}
             </ShellButton>
           </div>
         </DialogFrame>
@@ -1369,15 +1661,25 @@ export function SigningLiveShell({
 
       {consentedAt === null && !isDeclineDialogOpen ? (
         <DialogFrame
-          description={`${record.senderName} sent you "${record.envelopeTitle}" to sign electronically.`}
+          description={`${record.senderName} sent you "${record.envelopeTitle}" to ${isApprover ? "review and approve" : "sign"} electronically.`}
           onClose={() => undefined}
-          title="Before you sign"
+          title={isApprover ? "Before you approve" : "Before you sign"}
         >
           <div className="well max-h-[45vh] space-y-4 overflow-y-auto px-4 py-4 text-sm leading-6 text-(--secondary) sm:px-5">
-            {record.disclosure.sections.map((section) => (
-              <section key={section.heading}>
-                <h3 className="font-bold text-(--fg)">{section.heading}</h3>
-                <p className="mt-1">{section.text}</p>
+            {record.disclosure.sections.map((section, index) => (
+              <section key={`${index}-${section.heading}`}>
+                {section.heading ? (
+                  <h3 className="font-bold text-(--fg)">{section.heading}</h3>
+                ) : null}
+                <p
+                  className={
+                    section.heading
+                      ? "mt-1 whitespace-pre-line"
+                      : "whitespace-pre-line"
+                  }
+                >
+                  {section.text}
+                </p>
               </section>
             ))}
           </div>
@@ -1407,7 +1709,7 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              Decline
+              {isApprover ? "Reject" : "Decline"}
             </ShellButton>
             <ShellButton
               disabled={!isConsentChecked}
@@ -1440,8 +1742,8 @@ export function SigningLiveShell({
 
       {isDeclineDialogOpen ? (
         <DialogFrame
-          description={`The sender (${record.senderName}) will be notified that you declined. This cannot be undone.`}
-          title="Decline to sign?"
+          description={`The sender (${record.senderName}) will be notified that you ${isApprover ? "rejected it" : "declined"}. This ends the envelope for everyone and cannot be undone.`}
+          title={isApprover ? "Reject this document?" : "Decline to sign?"}
           onClose={() => {
             if (isDeclining) {
               return;
@@ -1459,6 +1761,7 @@ export function SigningLiveShell({
               autoFocus
               className="min-h-28"
               id="signing-decline-reason"
+              maxLength={MAX_DECLINE_REASON_LENGTH}
               name="signing-decline-reason"
               onChange={(event) => setDeclineReason(event.target.value)}
               placeholder="I'd like to discuss some terms first..."
@@ -1486,7 +1789,13 @@ export function SigningLiveShell({
               onClick={handleDeclineSigning}
               variant="danger"
             >
-              {isDeclining ? "Declining..." : "Decline to sign"}
+              {isApprover
+                ? isDeclining
+                  ? "Rejecting..."
+                  : "Reject"
+                : isDeclining
+                  ? "Declining..."
+                  : "Decline to sign"}
             </ShellButton>
           </div>
         </DialogFrame>
@@ -1497,9 +1806,11 @@ export function SigningLiveShell({
 
 function SigningToolbarStatus({
   hasLockedFields,
+  pageHasNoFields,
   remainingFields,
 }: {
   hasLockedFields: boolean;
+  pageHasNoFields: boolean;
   remainingFields: number;
 }) {
   return (
@@ -1540,7 +1851,11 @@ function SigningToolbarStatus({
             : `${remainingFields} required remaining`}
         </p>
         <p className="text-xs leading-tight text-(--tertiary)">
-          {hasLockedFields ? "Locked values visible" : "Current signer view"}
+          {pageHasNoFields
+            ? "No fields on this page"
+            : hasLockedFields
+              ? "Locked values visible"
+              : "Current signer view"}
         </p>
       </div>
     </div>
@@ -1558,7 +1873,9 @@ function CurrentSignerField({
   onTextChange,
   signatureEntry,
   signerDetailValue,
+  signerName,
   textValue,
+  tooLongMessage = null,
 }: {
   checkboxValue: boolean;
   field: SigningCurrentField;
@@ -1571,9 +1888,13 @@ function CurrentSignerField({
   onSignatureClick: () => void;
   onTextChange: (value: string) => void;
   signatureEntry?: SignatureEntry;
-  /** What a Name, Job title or Company box holds, or null while empty. */
+  /** What a Job title or Company box holds, or null while empty. */
   signerDetailValue: string | null;
+  /** What a name field shows: the name the sender gave this signer. */
+  signerName: string;
   textValue: string;
+  /** Set when a text answer is too long for its box on the document. */
+  tooLongMessage?: string | null;
 }) {
   const frame = getFieldFrame(field);
   const showInlineLabel = shouldShowInlineFieldLabel(field);
@@ -1631,7 +1952,8 @@ function CurrentSignerField({
     );
   }
 
-  if (field.type === "date") {
+  // Filled in for the signer: the day they sign, or their name.
+  if (field.type === "date" || field.type === "name") {
     return (
       <div
         className="absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-sm text-(--fg)"
@@ -1640,24 +1962,7 @@ function CurrentSignerField({
       >
         {showInlineValue ? (
           <p className="flex h-full items-center truncate px-2 text-[12px] font-semibold">
-            {localDateLabel}
-          </p>
-        ) : null}
-      </div>
-    );
-  }
-
-  // The name is shown as the sender entered it: nobody types into it.
-  if (field.type === "name") {
-    return (
-      <div
-        className="absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-sm text-(--fg)"
-        data-signing-field="true"
-        style={frame}
-      >
-        {showInlineValue ? (
-          <p className="flex h-full items-center truncate px-2 text-[12px] font-semibold">
-            {signerDetailValue || getFieldLabel(field)}
+            {field.type === "date" ? localDateLabel : signerName}
           </p>
         ) : null}
       </div>
@@ -1700,11 +2005,17 @@ function CurrentSignerField({
   if (field.type === "text") {
     return (
       <div
-        className="absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)] focus-within:bg-white"
+        className={`absolute z-2 overflow-hidden rounded-[0.375rem] border-2 focus-within:bg-white ${
+          tooLongMessage
+            ? "border-(--danger) bg-(--danger-soft)"
+            : "border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)]"
+        }`}
         data-signing-field="true"
         style={frame}
+        title={tooLongMessage ?? undefined}
       >
         <input
+          aria-invalid={tooLongMessage ? true : undefined}
           aria-label={getFieldLabel(field)}
           className="h-full w-full border-none bg-transparent px-2 text-sm text-(--fg) outline-none placeholder:text-(--placeholder)"
           id={`signing-field-${field.id}`}
@@ -1727,7 +2038,7 @@ function CurrentSignerField({
         }`}
         data-signing-field="true"
         style={frame}
-        title={isInvalid ? NUMBER_ENTRY_MESSAGE : undefined}
+        title={tooLongMessage ?? (isInvalid ? NUMBER_ENTRY_MESSAGE : undefined)}
       >
         <input
           aria-invalid={isInvalid ? true : undefined}
@@ -1944,6 +2255,13 @@ function VisibleFieldStamp({ field }: { field: SigningVisibleField }) {
   );
 }
 
+const signatureModeTabsPrimitives: SignatureModeTabsPrimitives = {
+  Content: TabsContent,
+  List: TabsList,
+  Root: Tabs,
+  Trigger: TabsTrigger,
+};
+
 function SignatureModal({
   existingEntry,
   drawnSignatureVersion,
@@ -1977,7 +2295,11 @@ function SignatureModal({
       return existingEntry.value;
     }
 
-    return fieldType === "initials" ? getInitials(signerName) : signerName;
+    // The same whole-character cut as typing, so applying the default
+    // submits what editing it would.
+    return fieldType === "initials"
+      ? truncateToWholeCharacters(getSignerInitials(signerName), 4)
+      : signerName;
   });
   const drawPreviewMessage =
     drawnSignatureVersion === 0
@@ -1993,7 +2315,7 @@ function SignatureModal({
 
   function handleTypedSignatureValueChange(value: string) {
     if (fieldType === "initials") {
-      setTypedSignatureValue(value.toUpperCase().slice(0, 4));
+      setTypedSignatureValue(truncateToWholeCharacters(value.toUpperCase(), 4));
       return;
     }
 
@@ -2008,90 +2330,72 @@ function SignatureModal({
       }
       onClose={onClose}
     >
-      <Tabs
-        className="gap-4"
-        onValueChange={(value) => onModeChange(value as "typed" | "drawn")}
-        value={signatureMode}
-      >
-        <TabsList className="segmented flex h-auto w-full p-1 group-data-horizontal/tabs:h-auto">
-          <TabsTrigger
-            className="segmented-item h-auto min-h-10 flex-1 data-active:bg-white data-active:text-(--fg) data-active:shadow-[0_1px_3px_rgba(28,29,43,0.12)] after:hidden"
-            value="typed"
-          >
-            Type
-          </TabsTrigger>
-          <TabsTrigger
-            className="segmented-item h-auto min-h-10 flex-1 data-active:bg-white data-active:text-(--fg) data-active:shadow-[0_1px_3px_rgba(28,29,43,0.12)] after:hidden"
-            value="drawn"
-          >
-            Draw
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
-
-      {signatureMode === "typed" ? (
-        <div className="space-y-4">
-          <label className="grid gap-1.5">
-            <span className="text-[0.8125rem] font-semibold text-(--secondary)">
-              {fieldType === "initials" ? "Type initials" : "Type signature"}
-            </span>
-            <input
-              autoFocus
-              className="field-input"
-              id={`signature-modal-${fieldType}`}
-              maxLength={fieldType === "initials" ? 4 : 80}
-              name={`signature-modal-${fieldType}`}
-              onChange={(event) =>
-                handleTypedSignatureValueChange(event.target.value)
-              }
-              placeholder={typedPlaceholder}
-              value={typedSignatureValue}
+      <SignatureModeTabs
+        drawnPanel={
+          <>
+            <SignatureDrawCanvas
+              emptyMessage={drawPreviewMessage}
+              // The canvas unmounts while the Type tab is shown, so it is seeded
+              // from the drawing that Apply would use, never a stale one.
+              initialDataUrl={drawnSignatureDataUrl}
+              key={drawnSignatureVersion}
+              onChange={setDrawnSignatureDataUrl}
             />
-          </label>
+            <div className="mt-2 flex justify-end">
+              <ShellButton
+                className="min-h-10 px-4 text-sm"
+                onClick={() => {
+                  setDrawnSignatureDataUrl(null);
+                  onClearDrawnSignature();
+                }}
+                variant="ghost"
+              >
+                Clear
+              </ShellButton>
+            </div>
+          </>
+        }
+        mode={signatureMode}
+        onModeChange={onModeChange}
+        primitives={signatureModeTabsPrimitives}
+        typedPanel={
+          <>
+            <label className="grid gap-1.5">
+              <span className="text-[0.8125rem] font-semibold text-(--secondary)">
+                {fieldType === "initials" ? "Type initials" : "Type signature"}
+              </span>
+              <input
+                autoFocus
+                className="field-input"
+                id={`signature-modal-${fieldType}`}
+                maxLength={fieldType === "initials" ? 4 : 80}
+                name={`signature-modal-${fieldType}`}
+                onChange={(event) =>
+                  handleTypedSignatureValueChange(event.target.value)
+                }
+                placeholder={typedPlaceholder}
+                value={typedSignatureValue}
+              />
+            </label>
 
-          <div className="well px-6 py-8 text-center">
-            <p
-              className={`text-[40px] leading-none sm:text-[52px] ${
-                normalizedTypedSignatureValue
-                  ? "text-(--fg)"
-                  : "text-(--placeholder)"
-              }`}
-              style={{ fontFamily: typedSignatureFont }}
-            >
-              {normalizedTypedSignatureValue || typedPlaceholder}
-            </p>
-            <p className="mt-4 text-xs font-medium text-(--tertiary)">
-              Rendered in signature style
-            </p>
-          </div>
-        </div>
-      ) : (
-        <div className="well p-3">
-          <SignatureDrawCanvas
-            emptyMessage={drawPreviewMessage}
-            initialDataUrl={
-              drawnSignatureVersion === 0 &&
-              existingEntry?.inputMethod === "drawn"
-                ? (existingEntry.imageDataUrl ?? null)
-                : null
-            }
-            key={drawnSignatureVersion}
-            onChange={setDrawnSignatureDataUrl}
-          />
-          <div className="mt-2 flex justify-end">
-            <ShellButton
-              className="min-h-10 px-4 text-sm"
-              onClick={() => {
-                setDrawnSignatureDataUrl(null);
-                onClearDrawnSignature();
-              }}
-              variant="ghost"
-            >
-              Clear
-            </ShellButton>
-          </div>
-        </div>
-      )}
+            <div className="well px-6 py-8 text-center">
+              <p
+                className={`text-[40px] leading-none sm:text-[52px] ${
+                  normalizedTypedSignatureValue
+                    ? "text-(--fg)"
+                    : "text-(--placeholder)"
+                }`}
+                style={{ fontFamily: typedSignatureFont }}
+              >
+                {normalizedTypedSignatureValue || typedPlaceholder}
+              </p>
+              <p className="mt-4 text-xs font-medium text-(--tertiary)">
+                Rendered in signature style
+              </p>
+            </div>
+          </>
+        }
+      />
 
       <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
         <ShellButton onClick={onClose} variant="secondary">
@@ -2407,10 +2711,29 @@ function DialogFrame({
   onClose: () => void;
   title: string;
 }) {
+  // These dialogs open from state, not from a Radix trigger, so on close
+  // Radix has nowhere to send focus and it falls to the top of the page.
+  // Remember what had focus when the dialog first rendered (before Radix
+  // moves focus into it) and send focus back there, as a keyboard user
+  // expects.
+  const [returnFocusTarget] = useState(() =>
+    typeof document === "undefined" ? null : document.activeElement,
+  );
+
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         className="max-h-[calc(100dvh-2rem)] max-w-[600px] overflow-y-auto p-0"
+        onCloseAutoFocus={(event) => {
+          if (
+            returnFocusTarget instanceof HTMLElement &&
+            returnFocusTarget !== document.body &&
+            returnFocusTarget.isConnected
+          ) {
+            event.preventDefault();
+            returnFocusTarget.focus();
+          }
+        }}
         showCloseButton={false}
       >
         <div>

@@ -1,6 +1,6 @@
 {
   "name": "signudoc",
-  "version": "0.3.0",
+  "version": "0.9.5",
   "license": "MIT",
   "private": true,
   "engines": {
@@ -25,12 +25,12 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@better-auth/core": "^1.7.25",
     "@better-auth/oauth-provider": "1.7.25",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@pdf-lib/fontkit": "^1.1.1",
     "@signpdf/placeholder-pdf-lib": "3.3.0",
     "@signpdf/signer-p12": "3.3.0",
-    "@signpdf/signpdf": "3.3.0",
     "@signpdf/utils": "3.3.0",
     "@vercel/blob": "^2.9.0",
     "@vercel/functions": "^3.11.1",
@@ -41,7 +41,7 @@
     "harfbuzzjs": "1.6.4",
     "lucide-react": "^0.577.0",
     "next": "16.4.6",
-    "node-forge": "1.4.2",
+    "node-forge": "1.4.3",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "5.5.207",
     "pg": "^8.23.1",

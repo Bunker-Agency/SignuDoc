@@ -30,7 +30,11 @@ import {
 } from "../services/email.ts";
 import { withUserEmailLegalFooter } from "../services/email-legal-footer.ts";
 import { consumeRateLimit } from "../security/rate-limit.ts";
-import { getClientIpHeaderNames } from "../security/request.ts";
+import {
+  getClientIpHeaderNames,
+  getRequestClient,
+  readClientIpSettings,
+} from "../security/request.ts";
 import {
   requireConfigValue,
   ServiceConfigurationError,
@@ -52,6 +56,7 @@ import { escapeHtml } from "../utils/html.ts";
 import { isRunningSetup } from "./setup-context.ts";
 import { signInEvents } from "./sign-in-events.ts";
 import {
+  isSsoEmailVerified,
   mayUsePassword,
   readPasswordSignInPolicy,
   readSsoConfig,
@@ -319,13 +324,12 @@ export function createAppAuth({
                 // A provider whose discovery cannot vouch for its ID tokens
                 // is left out rather than trusted unchecked.
                 requireIdTokenVerification: true,
-                // Microsoft Entra ID leaves email_verified out of its
-                // tokens. The organization's own directory is trusted for
-                // its addresses unless it says one is not verified.
+                // An address counts as verified only when the provider
+                // says so: a sign-in with a verified address is tied to the
+                // existing account with that address, so a missing claim
+                // must not count. See isSsoEmailVerified in sso.ts.
                 mapProfileToUser: (profile) => ({
-                  emailVerified:
-                    profile.email_verified !== false &&
-                    profile.email_verified !== "false",
+                  emailVerified: isSsoEmailVerified(profile),
                 }),
                 name: sso.name,
                 pkce: true,
@@ -393,8 +397,12 @@ export function createAppAuth({
       // migrated would refuse every sign-in until it was restarted.
       database: { validateSchema: false },
       // Where the visitor's address is read from, for rate limits and
-      // sessions: the same headers the rest of the app trusts.
-      ipAddress: { ipAddressHeaders: getClientIpHeaderNames(env) },
+      // sessions: the same headers, and the same trusted proxies, the rest
+      // of the app reads (src/lib/security/request.ts).
+      ipAddress: {
+        ipAddressHeaders: getClientIpHeaderNames(env),
+        trustedProxies: readClientIpSettings(env)?.trustedProxies,
+      },
       // Secure cookies whenever the site is served over HTTPS, which is
       // always in production except for a build run on localhost.
       useSecureCookies: baseURL.startsWith("https://"),
@@ -431,7 +439,7 @@ export function createAppAuth({
       minPasswordLength: 15,
       requireEmailVerification: true,
       revokeSessionsOnPasswordReset: true,
-      onPasswordReset: async ({ user }) => {
+      onPasswordReset: async ({ user }, request) => {
         // The reset signs every session out (above), and the AI assistants
         // connected to the account go too. Not caught: if they could not be
         // ended, the reset answers with an error rather than look complete.
@@ -445,6 +453,7 @@ export function createAppAuth({
             actorUserId: user.id,
             event: "password_reset",
             targetUserId: user.id,
+            ...getRequestClient(request?.headers, env),
           });
         } catch (error) {
           console.error("[auth] Could not record a password reset:", error);

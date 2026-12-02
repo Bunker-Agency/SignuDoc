@@ -6,6 +6,10 @@ import { getSignerPalette } from "@/components/envelopes/signer-palette";
 import { ShellButton } from "@/components/shared/form-shell";
 import { PageHeader } from "@/components/shared/page-header";
 import { StatusPanel } from "@/components/shared/status-panel";
+import {
+  describeEmailProblem,
+  describeNameProblem,
+} from "@/lib/recipient-validation";
 import { duplicateSignerEmailMessage } from "@/lib/schemas/signer";
 import type { UseTemplateData } from "@/lib/templates";
 
@@ -25,7 +29,6 @@ type PersonErrors = {
   name?: string;
 };
 
-const validEmailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const genericError = "Something went wrong. Please try again.";
 
 function findErrors(people: readonly Person[]): PersonErrors[] {
@@ -43,12 +46,15 @@ function findErrors(people: readonly Person[]): PersonErrors[] {
     const errors: PersonErrors = {};
     const email = person.email.trim().toLowerCase();
 
-    if (person.name.trim().length === 0) {
-      errors.name = "Name is required";
+    const nameProblem = describeNameProblem(person.name);
+    const emailProblem = describeEmailProblem(person.email);
+
+    if (nameProblem) {
+      errors.name = nameProblem;
     }
 
-    if (!validEmailPattern.test(email)) {
-      errors.email = "Enter a valid email address";
+    if (emailProblem) {
+      errors.email = emailProblem;
     } else if ((emailCounts.get(email) ?? 0) > 1) {
       errors.email = duplicateSignerEmailMessage;
     }
@@ -210,8 +216,21 @@ export function UseTemplateShell({
                       className="size-2 rounded-full"
                       style={{ backgroundColor: palette.color }}
                     />
-                    {index + 1}. {role.name}
+                    {role.step ?? index + 1}. {role.name}
                   </span>
+                  {index > 0 &&
+                  role.step !== undefined &&
+                  template.roles[index - 1]?.step === role.step ? (
+                    <p className="mt-2 text-[0.8125rem] leading-5 text-(--secondary)">
+                      Signs at the same time as{" "}
+                      {template.roles[index - 1]?.name}.
+                    </p>
+                  ) : null}
+                  {role.kind === "approver" ? (
+                    <p className="mt-2 text-[0.8125rem] leading-5 text-(--secondary)">
+                      Approves or rejects the document, with no fields.
+                    </p>
+                  ) : null}
 
                   <div className="mt-3 grid gap-x-4 gap-y-3 md:grid-cols-2">
                     <label className="grid auto-rows-min gap-1.5">

@@ -44,14 +44,13 @@ export const listEnvelopes: AssistantTool<
   name: "list_envelopes",
   rateLimit: { limit: 60, windowMs: 10 * 60 * 1000 },
   run: async (context, input) => {
-    // One row past the page shows whether there is a next page.
-    const rows = await listEnvelopesForUser(context.userId, input, undefined, {
-      extraRows: 1,
-    });
-    const shown = rows.slice(0, input.limit);
+    const { envelopes, hasMore } = await listEnvelopesForUser(
+      context.userId,
+      input,
+    );
 
     return {
-      envelopes: shown.map((row) => ({
+      envelopes: envelopes.map((row) => ({
         createdAt: toIso(row.createdAt),
         id: row.id,
         sentAt: toIso(row.sentAt),
@@ -63,7 +62,7 @@ export const listEnvelopes: AssistantTool<
         status: row.status,
         title: row.title,
       })),
-      hasMore: rows.length > input.limit,
+      hasMore,
       page: input.page,
     };
   },
@@ -149,7 +148,7 @@ export const getEnvelope: AssistantTool<
         email,
         name,
       })),
-      deadline: detail.deadline?.expiresAtLabel ?? null,
+      deadline: toIso(detail.deadline?.expiresAt),
       detailUrl: detailLink(envelopeId),
       fields,
       id: envelopeId,
