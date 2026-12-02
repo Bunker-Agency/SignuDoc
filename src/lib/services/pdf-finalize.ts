@@ -775,7 +775,6 @@ async function drawFieldValue(
     case "date":
     case "name":
     case "text":
-    case "name":
     case "job_title":
     case "company":
     case "number":

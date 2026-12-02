@@ -169,8 +169,6 @@ function getCanvasFieldLabel(
       return "Choose";
     case "radio":
       return "Option";
-    case "name":
-      return "Name";
     case "job_title":
       return "Job title";
     case "company":
@@ -216,8 +214,6 @@ function getFieldLabel(
       return "Choose one";
     case "radio":
       return "Option";
-    case "name":
-      return "Name";
     case "job_title":
       return "Job title";
     case "company":

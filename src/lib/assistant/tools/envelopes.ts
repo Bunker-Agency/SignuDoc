@@ -153,13 +153,20 @@ export const getEnvelope: AssistantTool<
       fields,
       id: envelopeId,
       pageCount: prepare.pageCount,
-      signers: detail.signers.map((signer) => ({
-        email: signer.email,
-        id: signer.id,
-        name: signer.name,
-        signOrder: signer.order,
-        status: signer.status,
-      })),
+      signers: detail.signers.map((signer) => {
+        const prepared = prepare.signers.find(({ id }) => id === signer.id);
+
+        return {
+          email: signer.email,
+          id: signer.id,
+          name: signer.name,
+          role: prepared?.role ?? "signer",
+          signOrder: signer.order,
+          // Signers who share a step sign at the same time.
+          signingStep: prepared?.step ?? signer.order,
+          status: signer.status,
+        };
+      }),
       status: detail.status,
       title: detail.title,
     };
